@@ -1,0 +1,1708 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gobble Escape — Kabur dari Hidangan Thanksgiving!</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { height:100%; background:#1d120b; }
+  body {
+    display:flex; align-items:center; justify-content:center;
+    font-family:"Trebuchet MS", Verdana, Arial, sans-serif;
+    overflow:hidden;
+  }
+  #wrap { position:relative; width:min(100vw, calc(100vh * 16 / 9)); aspect-ratio:16/9; max-height:100vh; }
+  canvas { display:block; width:100%; height:100%; background:#ff9a3c; }
+  .hudbtn {
+    position:absolute; top:10px; z-index:5;
+    font-family:"Trebuchet MS", Verdana, sans-serif; font-weight:800; font-size:13px;
+    color:#fff8e7; background:rgba(43,20,8,.72); border:2px solid rgba(255,214,140,.85);
+    border-radius:10px; padding:7px 12px; cursor:pointer; letter-spacing:.5px;
+  }
+  .hudbtn:hover { background:rgba(120,55,15,.9); }
+  #btnPause { right:118px; }
+  #btnMute  { right:10px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+  <button id="btnPause" class="hudbtn" type="button">JEDA</button>
+  <button id="btnMute" class="hudbtn" type="button">SUARA: ON</button>
+</div>
+<script>
+"use strict";
+/* =====================================================================
+   GOBBLE ESCAPE — kalkun raksasa kabur dari hidangan Thanksgiving.
+   2D side-runner, canvas 1280x720, semua gambar digambar vector di
+   canvas, semua suara disintesis WebAudio. Tanpa request network.
+   Ditulis dari nol untuk make.fun turkey-run-game-01.
+   ===================================================================== */
+
+var W = 1280, H = 720, GROUND = 600, GOAL_M = 1500;
+var cv = document.getElementById('game');
+var g = cv.getContext('2d');
+
+/* ---------- RNG deterministik (seed dari ?seed=) ---------- */
+var params = new URLSearchParams(location.search);
+var SEED = parseInt(params.get('seed') || '20261128', 10) || 20261128;
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0;
+  var t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t;
+  return ((t^t>>>14)>>>0)/4294967296; }; }
+var rng = mulberry32(SEED);
+function rr(a,b){ return a + rng()*(b-a); }
+function ri(a,b){ return Math.floor(rr(a,b+1)); }
+function pick(arr){ return arr[Math.floor(rng()*arr.length)]; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+
+/* ---------- state ---------- */
+var state = 'title';           // title | play | paused | caught | escaped
+var score = 0, bonus = 0, distance = 0;   // distance dalam meter
+var lives = 3, MAXLIVES = 4;
+var speed = 0;                 // px/detik (world scroll)
+var baseSpeed = 400;
+var time = 0, runTime = 0;
+var best = 0, bestScore = 0;
+try {
+  best = parseInt(localStorage.getItem('gobbleEscapeBest') || '0', 10) || 0;
+  bestScore = parseInt(localStorage.getItem('gobbleEscapeBestScore') || '0', 10) || 0;
+} catch(e) { best = 0; bestScore = 0; }
+var muted = false;
+try { muted = localStorage.getItem('gobbleEscapeMuted') === '1'; } catch(e) {}
+var shake = 0, flash = 0, flashColor = '255,60,40';
+var threat = 0.25;             // 0..1 seberapa dekat petani (0 jauh, 1 nempel)
+var slowTimer = 0;             // di lumpur
+var chiliTimer = 0;            // cabai: lari cepat
+var shield = false;            // perisai: tahan 1 tabrakan
+var invuln = 0;                // kebal sesaat setelah kena
+var spawnIn = 500;             // px sampai spawn berikutnya
+var powerTimer = 14;           // power-up di tanah
+var birdTimer = 7;             // burung penolong datang
+var obstacles = [], pickups = [], parts = [], floats = [], leaves = [];
+var clouds = [], trees = [], barns = [], fences = [], corns = [], pumpkins = [];
+var camX = 0;
+var clearedCount = 0;
+
+/* ---------- kalkun ---------- */
+var turkey = {
+  x: 300, y: GROUND, vy: 0, jumps: 0, sliding: 0, slideCd: 0,
+  run: 0, flap: 0, blink: 0, squash: 0
+};
+var bird = { active:false, x:-200, y:150, flap:0, dropIn:0, vx:0 };
+
+/* =====================================================================
+   AUDIO — semua WebAudio synth, tanpa file eksternal
+   ===================================================================== */
+var AC = null, master = null, musicGain = null, musicTimer = null;
+function audioInit(){
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = muted ? 0 : 0.9;
+    master.connect(AC.destination);
+    musicGain = AC.createGain(); musicGain.gain.value = 0.16;
+    musicGain.connect(master);
+  } catch(e) { AC = null; }
+}
+function tone(f, f2, dur, type, vol, delay){
+  if (!AC || muted) return;
+  try {
+    var t0 = AC.currentTime + (delay || 0);
+    var o = AC.createOscillator(), gn = AC.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(f, t0);
+    if (f2) o.frequency.exponentialRampToValueAtTime(Math.max(20,f2), t0+dur);
+    gn.gain.setValueAtTime(0.0001, t0);
+    gn.gain.exponentialRampToValueAtTime(vol || 0.2, t0+0.012);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
+    o.connect(gn); gn.connect(master);
+    o.start(t0); o.stop(t0+dur+0.05);
+  } catch(e) {}
+}
+function noiseHit(dur, vol, freq, q, delay, slideTo){
+  if (!AC || muted) return;
+  try {
+    var t0 = AC.currentTime + (delay || 0);
+    var len = Math.max(1, Math.floor(AC.sampleRate * dur));
+    var buf = AC.createBuffer(1, len, AC.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i=0;i<len;i++) d[i] = Math.random()*2-1;
+    var src = AC.createBufferSource(); src.buffer = buf;
+    var fl = AC.createBiquadFilter(); fl.type = 'bandpass';
+    fl.frequency.setValueAtTime(freq || 1200, t0); fl.Q.value = q || 1;
+    if (slideTo) fl.frequency.exponentialRampToValueAtTime(slideTo, t0+dur);
+    var gn = AC.createGain();
+    gn.gain.setValueAtTime(vol || 0.2, t0);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
+    src.connect(fl); fl.connect(gn); gn.connect(master);
+    src.start(t0); src.stop(t0+dur);
+  } catch(e) {}
+}
+function gobble(panicked){
+  if (!AC || muted) return;
+  var base = panicked ? 520 : 380;
+  for (var i=0;i<5;i++){
+    tone(base - i*28, base - i*28 - 90, 0.09, 'square', 0.16, i*0.085);
+    tone((base - i*28)*0.5, (base - i*28)*0.5 - 40, 0.09, 'triangle', 0.12, i*0.085);
+  }
+  tone(180, 320, 0.12, 'sine', 0.12, 0.46);
+}
+function sfx(name){
+  if (!AC || muted) return;
+  switch(name){
+    case 'jump':   noiseHit(0.16, 0.14, 900, 1, 0, 2600); tone(300, 640, 0.14, 'sine', 0.10); break;
+    case 'land':   noiseHit(0.08, 0.12, 300, 1); break;
+    case 'step':   noiseHit(0.05, 0.05, 500, 1); break;
+    case 'coin':   tone(880, 880, 0.07, 'sine', 0.16); tone(1318, 1318, 0.12, 'sine', 0.16, 0.07); break;
+    case 'power':  [523,659,784,1046].forEach(function(f,i){ tone(f,f,0.12,'triangle',0.18,i*0.07); }); break;
+    case 'shield': tone(392, 392, 0.1, 'sine', 0.16); tone(523, 523, 0.16, 'sine', 0.16, 0.09); break;
+    case 'shieldpop': tone(700, 90, 0.25, 'square', 0.18); noiseHit(0.2, 0.2, 2000, 1, 0, 300); break;
+    case 'hurt':   tone(220, 55, 0.35, 'sawtooth', 0.22); noiseHit(0.25, 0.18, 400, 1); break;
+    case 'swish':  noiseHit(0.22, 0.16, 3000, 2, 0, 500); break;
+    case 'hiss':   noiseHit(0.5, 0.10, 6000, 0.6); break;
+    case 'mud':    noiseHit(0.18, 0.12, 250, 1); break;
+    case 'chirp':  tone(2400, 3100, 0.08, 'sine', 0.10); tone(2900, 3600, 0.08, 'sine', 0.10, 0.1); break;
+    case 'drop':   tone(1200, 500, 0.25, 'sine', 0.10); break;
+    case 'thud':   tone(140, 60, 0.18, 'sine', 0.22); break;
+    case 'win':    [523,659,784,1046,784,1046,1318].forEach(function(f,i){ tone(f,f,0.22,'triangle',0.2,i*0.13); }); break;
+    case 'lose':   [392,370,349,311,262].forEach(function(f,i){ tone(f,f,0.3,'sawtooth',0.12,i*0.18); }); break;
+    case 'click':  tone(660, 660, 0.06, 'square', 0.1); break;
+  }
+}
+/* Melodi latar ala banjo: petikan ceria pentatonik C mayor */
+var MELODY = [523,659,784,659, 587,659,880,784, 659,587,523,587, 659,784,880,784,
+              784,659,587,659, 523,587,659,587, 523,0,392,523, 659,0,523,0];
+var BASS = [131,131,165,131, 175,165,131,196];
+var melIdx = 0, melNext = 0;
+function musicTick(){
+  if (!AC || muted || state !== 'play') return;
+  var now = AC.currentTime;
+  if (now < melNext) return;
+  var f = MELODY[melIdx % MELODY.length];
+  if (f) {
+    try {
+      var o = AC.createOscillator(), gn = AC.createGain();
+      o.type = 'triangle'; o.frequency.value = f;
+      gn.gain.setValueAtTime(0.5, now);
+      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      o.connect(gn); gn.connect(musicGain);
+      o.start(now); o.stop(now + 0.25);
+      // petikan kedua (banjo roll) lebih pelan
+      var o2 = AC.createOscillator(), g2 = AC.createGain();
+      o2.type = 'square'; o2.frequency.value = f*2;
+      g2.gain.setValueAtTime(0.10, now + 0.05);
+      g2.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      o2.connect(g2); g2.connect(musicGain);
+      o2.start(now + 0.05); o2.stop(now + 0.15);
+    } catch(e) {}
+  }
+  if (melIdx % 4 === 0) {
+    var bf = BASS[(melIdx/4|0) % BASS.length];
+    try {
+      var ob = AC.createOscillator(), gb = AC.createGain();
+      ob.type = 'sine'; ob.frequency.value = bf;
+      gb.gain.setValueAtTime(0.5, now);
+      gb.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+      ob.connect(gb); gb.connect(musicGain);
+      ob.start(now); ob.stop(now + 0.55);
+    } catch(e) {}
+  }
+  melIdx++; melNext = now + 0.21;
+}
+
+/* ---------- input ---------- */
+var keys = {};
+function doJump(){
+  audioInit();
+  if (state === 'title') { startGame(); return; }
+  if (state === 'caught' || state === 'escaped') { startGame(); return; }
+  if (state === 'paused') { togglePause(); return; }
+  if (state !== 'play') return;
+  if (turkey.jumps < 2) {
+    turkey.vy = turkey.jumps === 0 ? -1000 : -790;
+    turkey.jumps++;
+    turkey.flap = 0.35;
+    sfx('jump');
+    spawnFeathers(turkey.x - 10, turkey.y - 20, 4, '#c98a3f');
+    if (turkey.jumps === 2) gobble(false);
+  }
+}
+function doSlide(){
+  audioInit();
+  if (state !== 'play') return;
+  turkey.sliding = 0.55; turkey.slideCd = 0.15;
+}
+function togglePause(){
+  if (state === 'play') { state = 'paused'; setPauseBtn(); }
+  else if (state === 'paused') { state = 'play'; setPauseBtn(); }
+}
+function toggleMute(){
+  muted = !muted;
+  try { localStorage.setItem('gobbleEscapeMuted', muted ? '1' : '0'); } catch(e) {}
+  if (master) master.gain.value = muted ? 0 : 0.9;
+  setMuteBtn();
+}
+function setPauseBtn(){ document.getElementById('btnPause').textContent = (state === 'paused') ? 'LANJUT' : 'JEDA'; }
+function setMuteBtn(){ document.getElementById('btnMute').textContent = muted ? 'SUARA: OFF' : 'SUARA: ON'; }
+setMuteBtn();
+
+window.addEventListener('keydown', function(e){
+  if (e.repeat) { if (e.code === 'Space') e.preventDefault(); return; }
+  keys[e.code] = true;
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') { e.preventDefault(); doJump(); }
+  else if (e.code === 'ArrowDown' || e.code === 'KeyS') { e.preventDefault(); doSlide(); }
+  else if (e.code === 'KeyP' || e.code === 'Escape') togglePause();
+  else if (e.code === 'KeyM') toggleMute();
+  else if (e.code === 'KeyR' && (state === 'caught' || state === 'escaped' || state === 'paused')) startGame();
+  else if (e.code === 'Enter' && state === 'title') startGame();
+});
+window.addEventListener('keyup', function(e){ keys[e.code] = false; });
+cv.addEventListener('pointerdown', function(e){
+  audioInit();
+  var r = cv.getBoundingClientRect();
+  var mx = (e.clientX - r.left) * W / r.width;
+  var my = (e.clientY - r.top) * H / r.height;
+  if (my > H - 130) { doSlide(); return; }   // klik bawah = slide
+  doJump();
+});
+document.getElementById('btnPause').addEventListener('click', function(){ audioInit(); togglePause(); sfx('click'); });
+document.getElementById('btnMute').addEventListener('click', function(){ audioInit(); toggleMute(); sfx('click'); });
+window.addEventListener('blur', function(){ if (state === 'play') togglePause(); });
+
+/* ---------- helpers gambar ---------- */
+function ellipse(x, y, rx, ry, color){
+  g.fillStyle = color; g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, Math.PI*2); g.fill();
+}
+function rect(x, y, w, h, color){
+  g.fillStyle = color; g.fillRect(x, y, w, h);
+}
+function circle(x, y, r, color){
+  g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, Math.PI*2); g.fill();
+}
+function poly(pts, color){
+  g.fillStyle = color; g.beginPath();
+  g.moveTo(pts[0][0], pts[0][1]);
+  for (var i=1;i<pts.length;i++) g.lineTo(pts[i][0], pts[i][1]);
+  g.closePath(); g.fill();
+}
+function strokePoly(pts, color, lw){
+  g.strokeStyle = color; g.lineWidth = lw || 2; g.beginPath();
+  g.moveTo(pts[0][0], pts[0][1]);
+  for (var i=1;i<pts.length;i++) g.lineTo(pts[i][0], pts[i][1]);
+  g.closePath(); g.stroke();
+}
+function heart(x, y, s, color){
+  g.save(); g.translate(x, y); g.scale(s, s);
+  g.fillStyle = color; g.beginPath();
+  g.moveTo(0, 6);
+  g.bezierCurveTo(-11, -4, -6, -12, 0, -5);
+  g.bezierCurveTo(6, -12, 11, -4, 0, 6);
+  g.fill(); g.restore();
+}
+function rrRect(x, y, w, h, r, color){
+  g.fillStyle = color; g.beginPath();
+  g.moveTo(x+r, y); g.arcTo(x+w, y, x+w, y+h, r); g.arcTo(x+w, y+h, x, y+h, r);
+  g.arcTo(x, y+h, x, y, r); g.arcTo(x, y, x+w, y, r); g.closePath(); g.fill();
+}
+
+/* =====================================================================
+   LATAR — farm musim gugur golden-hour, parallax 6 lapis
+   ===================================================================== */
+function buildScenery(){
+  clouds = []; trees = []; barns = []; fences = []; corns = []; pumpkins = [];
+  for (var i=0;i<7;i++) clouds.push({x: rr(0,1600), y: rr(45,190), s: rr(0.7,1.5), v: rr(4,10)});
+  for (i=0;i<26;i++) trees.push({x: i*170 + rr(-40,40), h: rr(70,130), c: pick(['#5d6e2a','#6d7d2e','#7a5a24','#4e6423'])});
+  for (i=0;i<4;i++) barns.push({x: i*1400 + rr(200,700)});
+  for (i=0;i<40;i++) fences.push({x: i*150});
+  for (i=0;i<30;i++) corns.push({x: i*120 + rr(-20,20), h: rr(45,65)});
+  for (i=0;i<12;i++) pumpkins.push({x: rr(0,1600), s: rr(0.8,1.3)});
+}
+buildScenery();
+for (var li=0; li<26; li++) leaves.push({x: rr(0,W), y: rr(0,H), s: rr(4,9), vy: rr(12,30), vx: rr(-14,14), rot: rr(0,6.28), vr: rr(-1.5,1.5), c: pick(['#e07b2a','#c94f1e','#e8a83c','#a83c1e','#d2691e'])});
+
+function drawBackground(dt){
+  // langit sunset
+  var sky = g.createLinearGradient(0,0,0,GROUND);
+  sky.addColorStop(0, '#7a3b5e'); sky.addColorStop(0.28, '#c65a3c');
+  sky.addColorStop(0.55, '#ff8c42'); sky.addColorStop(0.8, '#ffb347');
+  sky.addColorStop(1, '#ffd98e');
+  g.fillStyle = sky; g.fillRect(0,0,W,GROUND+2);
+  // matahari
+  var sg = g.createRadialGradient(1060,170,10, 1060,170,150);
+  sg.addColorStop(0,'rgba(255,246,200,0.95)'); sg.addColorStop(0.35,'rgba(255,214,120,0.55)');
+  sg.addColorStop(1,'rgba(255,180,80,0)');
+  g.fillStyle = sg; g.beginPath(); g.arc(1060,170,150,0,Math.PI*2); g.fill();
+  circle(1060,170,58,'#fff3b0'); circle(1060,170,46,'#ffedb0');
+  // awan
+  for (var i=0;i<clouds.length;i++){
+    var c = clouds[i];
+    c.x -= c.v*dt*(state==='play'?1.4:1);
+    if (c.x < -180) { c.x = W+160; c.y = rr(45,190); }
+    g.fillStyle = 'rgba(255,220,180,0.85)';
+    ellipse(c.x, c.y, 62*c.s, 20*c.s, 'rgba(255,220,180,0.85)');
+    ellipse(c.x-38*c.s, c.y+8*c.s, 40*c.s, 15*c.s, 'rgba(255,205,160,0.85)');
+    ellipse(c.x+42*c.s, c.y+9*c.s, 44*c.s, 16*c.s, 'rgba(255,205,160,0.85)');
+  }
+  // bukit jauh
+  g.fillStyle = '#8a4a3a';
+  g.beginPath(); g.moveTo(0, 430);
+  for (var x=0;x<=W;x+=40) g.lineTo(x, 430 + Math.sin((x+camX*0.15)*0.004)*26 + Math.sin((x+camX*0.15)*0.011)*10);
+  g.lineTo(W, GROUND); g.lineTo(0, GROUND); g.closePath(); g.fill();
+  g.fillStyle = '#7a3f33';
+  g.beginPath(); g.moveTo(0, 480);
+  for (x=0;x<=W;x+=40) g.lineTo(x, 480 + Math.sin((x+camX*0.22)*0.005+2)*20);
+  g.lineTo(W, GROUND); g.lineTo(0, GROUND); g.closePath(); g.fill();
+  // pepohonan
+  for (i=0;i<trees.length;i++){
+    var t = trees[i];
+    var tx = ((t.x - camX*0.35) % (26*170) + 26*170) % (26*170) - 100;
+    var ty = 505;
+    rect(tx-7, ty-t.h*0.45, 14, t.h*0.45, '#5a3a1e');
+    circle(tx, ty-t.h*0.62, t.h*0.34, t.c);
+    circle(tx-t.h*0.22, ty-t.h*0.48, t.h*0.24, t.c);
+    circle(tx+t.h*0.22, ty-t.h*0.48, t.h*0.24, t.c);
+    circle(tx, ty-t.h*0.55, 5, '#e07b2a'); circle(tx-14, ty-t.h*0.4, 4, '#c94f1e');
+  }
+  // hutan makin rapat menjelang 1000 m — pohon tambahan di antara pohon
+  // biasa, muncul bertahap sampai gerbang hutan (hanya saat bermain)
+  var gp = clamp((distance - 1000) / 500, 0, 1);
+  if (gp > 0 && (state === 'play' || state === 'escaped')) {
+    g.save(); g.globalAlpha = gp;
+    for (i=0;i<trees.length;i++){
+      var t2 = trees[i];
+      var tx2 = ((t2.x + 85 - camX*0.35) % (26*170) + 26*170) % (26*170) - 100;
+      var ty2 = 505;
+      rect(tx2-6, ty2-t2.h*0.4, 12, t2.h*0.4, '#3d5220');
+      circle(tx2, ty2-t2.h*0.55, t2.h*0.3, '#2e4d1e');
+      circle(tx2-t2.h*0.19, ty2-t2.h*0.42, t2.h*0.21, '#2e4d1e');
+      circle(tx2+t2.h*0.19, ty2-t2.h*0.42, t2.h*0.21, '#3a5f26');
+    }
+    g.restore();
+  }
+  // lumbung merah + silo
+  for (i=0;i<barns.length;i++){
+    var b = barns[i];
+    var bx = ((b.x - camX*0.5) % 5600 + 5600) % 5600 - 400;
+    var by = 520;
+    rect(bx, by-120, 170, 120, '#a83226');
+    poly([[bx,by-120],[bx+85,by-175],[bx+170,by-120]], '#6e1f16');
+    rect(bx+70, by-52, 34, 52, '#5a1a12');
+    g.strokeStyle = '#e8d8b0'; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(bx+70, by-52); g.lineTo(bx+104, by); g.moveTo(bx+104, by-52); g.lineTo(bx+70, by); g.stroke();
+    rect(bx+18, by-100, 26, 22, '#ffd98e'); rect(bx+126, by-100, 26, 22, '#ffd98e');
+    g.strokeStyle = '#e8d8b0'; g.lineWidth = 2;
+    g.strokeRect(bx+18, by-100, 26, 22); g.strokeRect(bx+126, by-100, 26, 22);
+    rect(bx+195, by-150, 44, 150, '#c9c2b4');
+    ellipse(bx+217, by-150, 22, 12, '#8a7f70');
+    rect(bx+195, by-118, 44, 4, '#8a7f70'); rect(bx+195, by-84, 44, 4, '#8a7f70');
+  }
+  // ladang jagung
+  for (i=0;i<corns.length;i++){
+    var cn = corns[i];
+    var cx = ((cn.x - camX*0.7) % 3600 + 3600) % 3600 - 80;
+    var ch = cn.h;
+    g.strokeStyle = '#5d7a24'; g.lineWidth = 5;
+    g.beginPath(); g.moveTo(cx, 600); g.lineTo(cx + Math.sin(time*2+cx)*4, 600-ch); g.stroke();
+    g.fillStyle = '#7a9a2e';
+    ellipse(cx-10, 600-ch*0.55, 7, 22, '#7a9a2e');
+    ellipse(cx+11, 600-ch*0.7, 7, 20, '#6d8a26');
+    ellipse(cx, 600-ch*0.35, 9, 16, '#e8c33c');
+  }
+  // pagar kayu
+  for (i=0;i<fences.length;i++){
+    var f = fences[i];
+    var fx = ((f.x - camX) % 6000 + 6000) % 6000 - 80;
+    rect(fx, 545, 10, 55, '#7a5230');
+    rect(fx+4, 552, 146, 8, '#8a6238');
+    rect(fx+4, 574, 146, 8, '#8a6238');
+  }
+  // tanah
+  var grd = g.createLinearGradient(0,GROUND,0,H);
+  grd.addColorStop(0, '#9a6a30'); grd.addColorStop(0.25, '#7d5222'); grd.addColorStop(1, '#4e3013');
+  g.fillStyle = grd; g.fillRect(0, GROUND, W, H-GROUND);
+  rect(0, GROUND, W, 10, '#b5893c');
+  // rumput kering + labu
+  for (i=0;i<pumpkins.length;i++){
+    var p = pumpkins[i];
+    var px = ((p.x - camX) % 1600 + 1600) % 1600 - 60;
+    ellipse(px, 612, 20*p.s, 13*p.s, '#d2691e');
+    ellipse(px-6, 610, 8*p.s, 10*p.s, '#e07b2a');
+    rect(px-2, 596, 4, 8, '#5d7a24');
+  }
+  g.strokeStyle = 'rgba(60,35,10,0.5)'; g.lineWidth = 2;
+  for (i=0;i<40;i++){
+    var gx = ((i*173 - camX*1.3) % 1300 + 1300) % 1300 - 20;
+    g.beginPath(); g.moveTo(gx, 640 + (i%5)*14); g.lineTo(gx+6, 632 + (i%5)*14); g.stroke();
+  }
+  // gerbang hutan di kejauhan saat hampir menang
+  if (distance > 1200 && (state === 'play' || state === 'escaped')) {
+    var gp = clamp((distance-1200)/300, 0, 1);
+    var gateX = W - 260 + (1-gp)*500;
+    drawForestGate(gateX, 470, 1);
+  }
+}
+function drawForestGate(x, y, s){
+  g.save(); g.translate(x, y); g.scale(s, s);
+  g.fillStyle = '#2e4d1e';
+  circle(-40, -40, 55, '#2e4d1e'); circle(40, -50, 60, '#3a5f26'); circle(0, -70, 58, '#2e4d1e');
+  circle(-80, 10, 40, '#3a5f26'); circle(85, 5, 42, '#2e4d1e');
+  g.fillStyle = '#4e3013';
+  rect(-95, -10, 16, 140, '#4e3013'); rect(79, -10, 16, 140, '#4e3013');
+  rect(-95, -18, 190, 16, '#5d3a17');
+  g.fillStyle = '#ffd98e'; g.font = 'bold 15px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+  g.fillText('HUTAN', 0, -24);
+  g.restore();
+}
+
+/* =====================================================================
+   KALKUN RAKSASA — vector ekspresif
+   ===================================================================== */
+function drawTurkey(x, y, o){
+  o = o || {};
+  var run = o.run || 0, jumping = !!o.jumping, sliding = !!o.sliding;
+  var blink = o.blink || 0, scale = o.scale || 1, scared = o.scared !== false;
+  var flap = o.flap || 0;
+  g.save(); g.translate(x, y); g.scale(scale, scale);
+  if (blink > 0 && Math.floor(time*14)%2 === 0) g.globalAlpha = 0.35;
+  var bob = jumping ? 0 : Math.sin(run*2)*2;
+  // bayangan
+  ellipse(0, 4, 52, 9, 'rgba(30,15,5,0.35)');
+  g.translate(0, bob);
+  var legSwing = jumping ? 0.5 : Math.sin(run)*0.9;
+  // kaki (oranye)
+  g.strokeStyle = '#e07b2a'; g.lineWidth = 7; g.lineCap = 'round';
+  var ly = sliding ? -14 : -34;
+  g.beginPath(); g.moveTo(-12, ly); g.lineTo(-12 + Math.sin(run)*14, 0); g.stroke();
+  g.beginPath(); g.moveTo(12, ly); g.lineTo(12 - Math.sin(run)*14, 0); g.stroke();
+  g.fillStyle = '#e07b2a';
+  poly([[-22,0],[-2,0],[-12,-7]], '#e07b2a'); poly([[2,0],[22,0],[12,-7]], '#e07b2a');
+  if (!sliding) {
+    // ekor mengembang (kipas)
+    var cols = ['#6b4423','#8a5a2b','#a0662c','#c07f35','#d2691e','#b5651d'];
+    for (var i=0;i<6;i++){
+      var a = (-0.95 + i*0.38) + (jumping ? -0.25 : Math.sin(run)*0.04);
+      g.save(); g.rotate(a);
+      g.fillStyle = cols[i];
+      g.beginPath(); g.ellipse(-52, -58, 15, 44, 0, 0, Math.PI*2); g.fill();
+      g.fillStyle = '#e8c33c';
+      g.beginPath(); g.ellipse(-52, -92, 9, 12, 0, 0, Math.PI*2); g.fill();
+      g.fillStyle = '#3a5f26';
+      g.beginPath(); g.ellipse(-52, -88, 4, 6, 0, 0, Math.PI*2); g.fill();
+      g.restore();
+    }
+    // badan besar
+    var bodyGrad = g.createLinearGradient(0,-95,0,0);
+    bodyGrad.addColorStop(0,'#a0662c'); bodyGrad.addColorStop(0.6,'#8a5a2b'); bodyGrad.addColorStop(1,'#6b4423');
+    g.fillStyle = bodyGrad;
+    g.beginPath(); g.ellipse(0, -48, 52, 50, 0, 0, Math.PI*2); g.fill();
+    // dada lebih terang
+    g.fillStyle = '#c98a3f';
+    g.beginPath(); g.ellipse(18, -38, 30, 34, 0.15, 0, Math.PI*2); g.fill();
+    // bulu dada
+    g.strokeStyle = 'rgba(90,50,15,0.5)'; g.lineWidth = 2;
+    for (var b=0;b<4;b++){ g.beginPath(); g.arc(18, -30+b*12, 12, 0.15, Math.PI-0.15); g.stroke(); }
+    // sayap mengepak
+    var wingA = jumping || flap>0 ? -0.9 + Math.sin(time*22)*0.5 : Math.sin(run)*0.12;
+    g.save(); g.translate(-6, -52); g.rotate(wingA);
+    g.fillStyle = '#7a4a22';
+    g.beginPath(); g.ellipse(-14, 0, 30, 15, -0.3, 0, Math.PI*2); g.fill();
+    g.fillStyle = '#a0662c';
+    g.beginPath(); g.ellipse(-20, 4, 20, 9, -0.3, 0, Math.PI*2); g.fill();
+    g.restore();
+  } else {
+    // pose slide: badan mendatar
+    var bg2 = g.createLinearGradient(0,-40,0,0);
+    bg2.addColorStop(0,'#a0662c'); bg2.addColorStop(1,'#6b4423');
+    g.fillStyle = bg2;
+    g.beginPath(); g.ellipse(-4, -22, 62, 24, 0, 0, Math.PI*2); g.fill();
+    g.fillStyle = '#c98a3f';
+    g.beginPath(); g.ellipse(22, -18, 26, 14, 0, 0, Math.PI*2); g.fill();
+    g.fillStyle = '#7a4a22';
+    g.beginPath(); g.ellipse(-14, -30, 26, 10, -0.2, 0, Math.PI*2); g.fill();
+  }
+  // leher + kepala
+  var hx = sliding ? 58 : 42, hy = sliding ? -42 : -96;
+  g.strokeStyle = '#c98a3f'; g.lineWidth = 13; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(24, -72); g.lineTo(hx-6, hy+8); g.stroke();
+  // kepala
+  circle(hx, hy, 17, '#d2691e');
+  circle(hx+3, hy-2, 12, '#e07b2a');
+  // pial merah + snood
+  g.fillStyle = '#c0392b';
+  g.beginPath(); g.ellipse(hx+8, hy+12, 5, 11, 0.2, 0, Math.PI*2); g.fill();
+  g.beginPath(); g.ellipse(hx+10, hy-8, 4, 9, 0.4, 0, Math.PI*2); g.fill();
+  // paruh
+  poly([[hx+12, hy-4],[hx+30, hy+1],[hx+12, hy+6]], '#f5a623');
+  // mata ekspresif (khawatir, melirik ke belakang)
+  var eyeY = hy - 6;
+  circle(hx+4, eyeY, 7, '#ffffff');
+  if (scared) {
+    circle(hx+1, eyeY+1, 3.4, '#1a1a1a');
+    g.strokeStyle = '#1a1a1a'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(hx-3, eyeY-9); g.lineTo(hx+9, eyeY-7); g.stroke();
+  } else {
+    circle(hx+6, eyeY+1, 3.4, '#1a1a1a');
+    g.strokeStyle = '#1a1a1a'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(hx-2, eyeY-9); g.quadraticCurveTo(hx+4, eyeY-13, hx+10, eyeY-9); g.stroke();
+  }
+  // keringat panik
+  if (scared && Math.floor(time*3)%2 === 0) {
+    g.fillStyle = '#bfe8ff';
+    g.beginPath(); g.ellipse(hx-14, hy-16, 3, 5, 0.4, 0, Math.PI*2); g.fill();
+  }
+  g.restore();
+  // gelembung perisai
+  if (o.shield) {
+    g.save();
+    var sh = g.createRadialGradient(x, y-55, 20, x, y-55, 85);
+    sh.addColorStop(0, 'rgba(120,200,255,0.08)');
+    sh.addColorStop(0.85, 'rgba(120,200,255,0.25)');
+    sh.addColorStop(1, 'rgba(180,230,255,0.55)');
+    g.fillStyle = sh;
+    g.beginPath(); g.arc(x, y-55, 85 + Math.sin(time*6)*3, 0, Math.PI*2); g.fill();
+    g.strokeStyle = 'rgba(200,235,255,0.9)'; g.lineWidth = 3;
+    g.beginPath(); g.arc(x, y-55, 85 + Math.sin(time*6)*3, 0, Math.PI*2); g.stroke();
+    g.restore();
+  }
+  // jejak api cabai
+  if (o.chili) {
+    for (var f=0; f<3; f++){
+      var fy = y - 20 - f*16 - Math.sin(time*20+f)*4;
+      g.fillStyle = f===0 ? '#ff6b1a' : (f===1 ? '#ffa31a' : '#ffd23c');
+      g.beginPath(); g.ellipse(x - 58 - f*12, fy, 10 - f*2, 14 - f*3, -0.3, 0, Math.PI*2); g.fill();
+    }
+  }
+}
+
+/* =====================================================================
+   PETANI — pengejar utama (manusia, membawa pisau ukir)
+   ===================================================================== */
+function drawFarmer(x, y, o){
+  o = o || {};
+  var run = o.run || 0, threat = o.threat || 0, scale = o.scale || 1;
+  var reach = 0.4 + threat*0.6;
+  g.save(); g.translate(x, y); g.scale(scale, scale);
+  ellipse(0, 4, 46, 8, 'rgba(30,15,5,0.35)');
+  var bob = Math.abs(Math.sin(run))*3;
+  g.translate(0, -bob);
+  // kaki denim
+  g.strokeStyle = '#3a5a8a'; g.lineWidth = 11; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(-8, -52); g.lineTo(-8 + Math.sin(run)*20, 0); g.stroke();
+  g.beginPath(); g.moveTo(10, -52); g.lineTo(10 - Math.sin(run)*20, 0); g.stroke();
+  g.fillStyle = '#5a3a1e';
+  poly([[-20,0],[0,0],[-10,-6]], '#5a3a1e'); poly([[0,0],[20,0],[10,-6]], '#5a3a1e');
+  // badan: kemeja kotak-kotak + overall
+  rect(-24, -108, 50, 60, '#b83226');
+  g.strokeStyle = 'rgba(255,255,255,0.55)'; g.lineWidth = 2;
+  for (var i=0;i<3;i++){ g.beginPath(); g.moveTo(-24+i*17, -108); g.lineTo(-24+i*17, -48); g.stroke(); }
+  g.beginPath(); g.moveTo(-24, -88); g.lineTo(26, -88); g.stroke();
+  g.beginPath(); g.moveTo(-24, -66); g.lineTo(26, -66); g.stroke();
+  rect(-20, -108, 40, 26, '#3a5a8a');
+  rect(-20, -108, 8, 26, '#2c4a72'); rect(12, -108, 8, 26, '#2c4a72');
+  // lengan depan meraih ke kanan
+  g.strokeStyle = '#b83226'; g.lineWidth = 10; g.lineCap = 'round';
+  var reachX = 26 + reach*26, reachY = -88 - Math.sin(run*0.5)*3;
+  g.beginPath(); g.moveTo(20, -96); g.lineTo(reachX, reachY); g.stroke();
+  circle(reachX, reachY, 7, '#e8b88a');
+  // lengan belakang mengacungkan PISAU UKIR
+  var wave = Math.sin(time*9)*0.35;
+  g.strokeStyle = '#b83226'; g.lineWidth = 10;
+  g.beginPath(); g.moveTo(-18, -96); g.lineTo(-34, -132 + wave*10); g.stroke();
+  g.save(); g.translate(-34, -132 + wave*10); g.rotate(-0.7 + wave*0.3);
+  rect(-4, -52, 9, 26, '#5a3a1e');
+  poly([[-7,-52],[7,-52],[10,-88],[0,-100],[-10,-88]], '#dfe6ea');
+  g.fillStyle = 'rgba(255,255,255,0.85)'; g.fillRect(-2, -92, 3, 34);
+  g.restore();
+  // kepala + topi jerami + janggut
+  circle(2, -128, 20, '#e8b88a');
+  g.fillStyle = '#6b4423';
+  g.beginPath(); g.ellipse(2, -114, 16, 9, 0, 0, Math.PI); g.fill();
+  g.beginPath(); g.ellipse(2, -112, 15, 8, 0, 0, Math.PI*2); g.fill();
+  // topi jerami
+  g.fillStyle = '#e8c33c';
+  g.beginPath(); g.ellipse(2, -142, 32, 9, 0, 0, Math.PI*2); g.fill();
+  g.beginPath(); g.ellipse(2, -148, 18, 12, 0, Math.PI, 0); g.fill();
+  rect(-16, -150, 36, 5, '#8a5a2b');
+  // mata marah (lucu), alis tebal, kumis
+  g.fillStyle = '#ffffff';
+  circle(-5, -132, 5, '#ffffff'); circle(9, -132, 5, '#ffffff');
+  g.fillStyle = '#1a1a1a';
+  circle(-4, -131, 2.4, '#1a1a1a'); circle(10, -131, 2.4, '#1a1a1a');
+  g.strokeStyle = '#3a2a12'; g.lineWidth = 3;
+  g.beginPath(); g.moveTo(-10, -140); g.lineTo(0, -137); g.stroke();
+  g.beginPath(); g.moveTo(4, -137); g.lineTo(14, -140); g.stroke();
+  g.beginPath(); g.moveTo(-6, -120); g.quadraticCurveTo(2, -114, 10, -120); g.stroke();
+  // mulut menggeram
+  g.strokeStyle = '#7a1e12'; g.lineWidth = 2.5;
+  g.beginPath(); g.arc(2, -118, 6, 0.15, Math.PI-0.15); g.stroke();
+  g.restore();
+}
+
+/* =====================================================================
+   RINTANGAN & MUSUH TAMBAHAN
+   ===================================================================== */
+function drawOven(x, y, t){
+  // OVEN menyala — harus dilompati
+  g.save(); g.translate(x, y);
+  ellipse(0, 2, 62, 8, 'rgba(30,15,5,0.4)');
+  var glow = 0.5 + Math.sin(t*7)*0.2;
+  var gg = g.createRadialGradient(0, -40, 5, 0, -40, 90);
+  gg.addColorStop(0, 'rgba(255,120,20,'+(0.5*glow+0.25)+')');
+  gg.addColorStop(1, 'rgba(255,120,20,0)');
+  g.fillStyle = gg; g.beginPath(); g.arc(0, -40, 90, 0, Math.PI*2); g.fill();
+  // badan oven
+  rrRect(-55, -88, 110, 88, 8, '#2b2b33');
+  rrRect(-55, -88, 110, 14, 8, '#3a3a44');
+  rect(-48, -78, 96, 5, '#55555f');
+  // pintu + jendela api
+  rrRect(-40, -58, 80, 52, 6, '#1a1a20');
+  var fg = g.createLinearGradient(0,-54,0,-10);
+  fg.addColorStop(0,'#ffdd55'); fg.addColorStop(0.5,'#ff7b1a'); fg.addColorStop(1,'#d63c0a');
+  g.fillStyle = fg; g.fillRect(-34, -52, 68, 40);
+  // api di jendela
+  g.fillStyle = '#ffdd55';
+  for (var i=0;i<4;i++){
+    var fx = -26 + i*17 + Math.sin(t*9+i*2)*3;
+    var fh = 14 + Math.sin(t*11+i*1.7)*6;
+    g.beginPath(); g.ellipse(fx, -14 - fh*0.4, 6, fh*0.55, 0, 0, Math.PI*2); g.fill();
+  }
+  // gagang + kenop
+  rect(-40, -64, 80, 6, '#c9c9d4');
+  circle(-28, -74, 4, '#ff7b1a'); circle(0, -74, 4, '#e8c33c'); circle(28, -74, 4, '#ff7b1a');
+  // cerobong + asap
+  rect(28, -118, 18, 32, '#3a3a44');
+  g.fillStyle = 'rgba(200,200,205,0.5)';
+  for (i=0;i<3;i++){
+    var ay = -128 - ((t*22 + i*16) % 48);
+    circle(37 + Math.sin(t*2+i)*6, ay, 7 + i*2, 'rgba(200,200,205,0.45)');
+  }
+  // api di atas oven
+  for (i=0;i<3;i++){
+    var tx2 = -30 + i*30;
+    var th = 16 + Math.sin(t*13 + i*2.4)*7;
+    g.fillStyle = i%2 ? '#ff7b1a' : '#ffb31a';
+    g.beginPath(); g.ellipse(tx2, -90 - th*0.35, 9, th*0.55, 0, 0, Math.PI*2); g.fill();
+  }
+  // kaki
+  rect(-48, 0, 8, 8, '#1a1a20'); rect(40, 0, 8, 8, '#1a1a20');
+  g.restore();
+}
+function drawKnifeTrap(x, y, t){
+  // PISAU UKIR berayun di tiang — harus SLIDE (atau lompat tinggi)
+  var pivotY = y - 150;
+  var a = Math.sin(t*2.6)*0.55;
+  g.save(); g.translate(x, y);
+  ellipse(0, 2, 40, 6, 'rgba(30,15,5,0.35)');
+  rect(-6, -150, 12, 150, '#7a5230');
+  rect(-20, -156, 40, 10, '#5d3a17');
+  circle(0, -150, 7, '#3a3a44');
+  g.save(); g.translate(0, -150); g.rotate(a);
+  rect(-5, 0, 10, 30, '#5a3a1e');
+  var blade = g.createLinearGradient(-8, 30, 8, 30);
+  blade.addColorStop(0, '#f2f5f7'); blade.addColorStop(1, '#b9c2c9');
+  g.fillStyle = blade;
+  poly([[-8,28],[8,28],[11,86],[0,108],[-11,86]], '#dfe6ea');
+  g.fillStyle = 'rgba(255,255,255,0.9)'; g.fillRect(-2, 34, 3, 58);
+  g.strokeStyle = '#8a979e'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(-8, 30); g.lineTo(-11, 86); g.lineTo(0, 108); g.stroke();
+  g.restore();
+  // kilau peringatan
+  if (Math.floor(t*3)%2 === 0) {
+    g.fillStyle = 'rgba(255,60,40,0.9)';
+    g.font = 'bold 13px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+    g.strokeStyle = 'rgba(40,10,5,0.9)'; g.lineWidth = 4;
+    g.strokeText('! SLIDE !', 0, -168);
+    g.fillText('! SLIDE !', 0, -168);
+  }
+  g.restore();
+}
+function drawFenceOb(x, y){
+  g.save(); g.translate(x, y);
+  ellipse(0, 2, 50, 6, 'rgba(30,15,5,0.3)');
+  rect(-44, -72, 11, 72, '#7a5230'); rect(33, -72, 11, 72, '#7a5230');
+  rect(-50, -64, 100, 9, '#8a6238'); rect(-50, -40, 100, 9, '#8a6238');
+  circle(-38, -72, 6, '#8a6238'); circle(38, -72, 6, '#8a6238');
+  g.restore();
+}
+function drawHay(x, y){
+  g.save(); g.translate(x, y);
+  ellipse(0, 2, 58, 7, 'rgba(30,15,5,0.35)');
+  g.fillStyle = '#d9a83c';
+  g.beginPath(); g.ellipse(0, -34, 56, 36, 0, Math.PI, 0); g.fill();
+  g.strokeStyle = '#b5893c'; g.lineWidth = 2;
+  for (var i=-4;i<=4;i++){
+    g.beginPath(); g.moveTo(i*11, -66 + Math.abs(i)*3); g.lineTo(i*13, -14); g.stroke();
+  }
+  // garpu rumput menancap
+  g.strokeStyle = '#8a6238'; g.lineWidth = 4;
+  g.beginPath(); g.moveTo(30, -66); g.lineTo(44, -104); g.stroke();
+  g.strokeStyle = '#c9c9d4'; g.lineWidth = 3;
+  for (i=-1;i<=1;i++){ g.beginPath(); g.moveTo(44+i*6, -104); g.lineTo(44+i*7, -118); g.stroke(); }
+  g.restore();
+}
+function drawMud(x, y, t){
+  g.save(); g.translate(x, y);
+  ellipse(0, 0, 82, 13, '#5d3a17');
+  ellipse(0, -2, 70, 10, '#6b4423');
+  ellipse(-30, -3, 20, 5, '#7d5222');
+  ellipse(28, -3, 24, 5, '#7d5222');
+  g.fillStyle = 'rgba(255,220,150,0.35)';
+  var bx = -40 + ((t*30) % 80);
+  circle(bx, -4, 3 + Math.sin(t*5)*1, 'rgba(255,220,150,0.4)');
+  g.fillStyle = '#3a2a12'; g.font = 'bold 12px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+  g.fillText('LUMPUR — LAMBAT!', 0, 26);
+  g.restore();
+}
+function drawZombie(x, y, t, run){
+  // ZOMBIE — rintangan berjalan, lompatilah
+  g.save(); g.translate(x, y);
+  ellipse(0, 3, 30, 6, 'rgba(30,15,5,0.35)');
+  var sw = Math.sin(run*2.2)*4;
+  g.strokeStyle = '#7a9a2e'; g.lineWidth = 9; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(-8, -48); g.lineTo(-10 + sw, 0); g.stroke();
+  g.beginPath(); g.moveTo(8, -48); g.lineTo(10 - sw, 0); g.stroke();
+  rect(-22, -96, 44, 52, '#5a5a52');
+  g.fillStyle = '#8a2a1a'; g.fillRect(-22, -78, 44, 6);
+  // lengan terentang ke depan (mengejar!)
+  g.strokeStyle = '#7a9a2e'; g.lineWidth = 9;
+  g.beginPath(); g.moveTo(16, -88); g.lineTo(44, -84 + Math.sin(run*3)*3); g.stroke();
+  g.beginPath(); g.moveTo(14, -74); g.lineTo(40, -66 + Math.sin(run*3+1)*3); g.stroke();
+  circle(46, -83 + Math.sin(run*3)*3, 6, '#7a9a2e');
+  circle(42, -65 + Math.sin(run*3+1)*3, 6, '#7a9a2e');
+  circle(0, -112, 17, '#7a9a2e');
+  g.fillStyle = '#5d7a24'; g.beginPath(); g.ellipse(0, -102, 14, 8, 0, 0, Math.PI); g.fill();
+  g.fillStyle = '#fff';
+  circle(-6, -114, 5, '#fff'); circle(7, -114, 5, '#fff');
+  g.fillStyle = '#1a1a1a';
+  circle(-6, -114, 2, '#1a1a1a'); circle(7, -114, 2, '#1a1a1a');
+  g.strokeStyle = '#1a1a1a'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(-8, -100); g.lineTo(8, -100); g.stroke();
+  g.restore();
+}
+function drawOrc(x, y, t, run){
+  // ORC — besar, lambat, bawa pentungan
+  g.save(); g.translate(x, y);
+  ellipse(0, 3, 36, 7, 'rgba(30,15,5,0.4)');
+  var sw = Math.sin(run*1.8)*5;
+  g.strokeStyle = '#3a4d1e'; g.lineWidth = 12; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(-12, -60); g.lineTo(-14 + sw, 0); g.stroke();
+  g.beginPath(); g.moveTo(12, -60); g.lineTo(14 - sw, 0); g.stroke();
+  rect(-30, -122, 60, 66, '#4a3a22');
+  g.fillStyle = '#6b5a3a'; g.fillRect(-30, -96, 60, 8);
+  g.strokeStyle = '#2e5d1e'; g.lineWidth = 11;
+  g.beginPath(); g.moveTo(-26, -112); g.lineTo(-46, -70); g.stroke();
+  circle(-46, -68, 7, '#2e5d1e');
+  // pentungan
+  g.strokeStyle = '#5d3a17'; g.lineWidth = 8;
+  g.beginPath(); g.moveTo(24, -110); g.lineTo(48, -136); g.stroke();
+  circle(50, -138, 9, '#6b4423');
+  circle(0, -140, 21, '#2e5d1e');
+  g.fillStyle = '#1e3d12';
+  poly([[-16,-152],[-6,-158],[-2,-146]], '#1e3d12'); poly([[6,-158],[16,-152],[8,-146]], '#1e3d12');
+  g.fillStyle = '#fff';
+  circle(-8, -142, 5, '#fff'); circle(8, -142, 5, '#fff');
+  g.fillStyle = '#c0392b';
+  circle(-8, -142, 2.2, '#c0392b'); circle(8, -142, 2.2, '#c0392b');
+  g.fillStyle = '#fff';
+  poly([[-6,-128],[0,-122],[6,-128],[4,-134],[-4,-134]], '#fff');
+  g.fillStyle = '#fff';
+  poly([[-12,-126],[-8,-134],[-4,-126]], '#fff'); poly([[4,-126],[8,-134],[12,-126]], '#fff');
+  g.strokeStyle = '#1a1a1a'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(-10, -128); g.lineTo(10, -128); g.stroke();
+  g.restore();
+}
+function drawGoblin(x, y, t, run){
+  // GOBLIN — kecil, cepat, telinga runcing
+  g.save(); g.translate(x, y);
+  ellipse(0, 3, 22, 5, 'rgba(30,15,5,0.35)');
+  var sw = Math.sin(run*6)*6;
+  g.strokeStyle = '#4a5a1e'; g.lineWidth = 7; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(-6, -28); g.lineTo(-8 + sw, 0); g.stroke();
+  g.beginPath(); g.moveTo(6, -28); g.lineTo(8 - sw, 0); g.stroke();
+  rect(-14, -52, 28, 26, '#6b3a5a');
+  circle(0, -62, 13, '#5a7a2e');
+  poly([[-12,-66],[-30,-78],[-12,-58]], '#5a7a2e');
+  poly([[12,-66],[30,-78],[12,-58]], '#5a7a2e');
+  g.fillStyle = '#fff';
+  circle(-5, -64, 4, '#fff'); circle(5, -64, 4, '#fff');
+  g.fillStyle = '#1a1a1a';
+  circle(-4, -64, 2, '#1a1a1a'); circle(6, -64, 2, '#1a1a1a');
+  g.strokeStyle = '#1a1a1a'; g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(-6, -54); g.lineTo(6, -54); g.stroke();
+  g.restore();
+}
+
+/* ---------- pickup & power-up ---------- */
+function drawCornItem(x, y, t){
+  g.save(); g.translate(x, y + Math.sin(t*4)*4);
+  var gl = g.createRadialGradient(0,0,2, 0,0,34);
+  gl.addColorStop(0,'rgba(255,220,80,0.5)'); gl.addColorStop(1,'rgba(255,220,80,0)');
+  g.fillStyle = gl; g.beginPath(); g.arc(0,0,34,0,Math.PI*2); g.fill();
+  g.fillStyle = '#e8c33c';
+  g.beginPath(); g.ellipse(0, 0, 12, 20, 0, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#c9a227';
+  for (var i=-1;i<=1;i++){ g.fillRect(i*7-1, -14, 2, 28); }
+  g.fillStyle = '#5d7a24';
+  poly([[-12,8],[-4,2],[-12,-14]], '#5d7a24'); poly([[12,8],[4,2],[12,-14]], '#5d7a24');
+  g.restore();
+}
+function drawFeatherItem(x, y, t){
+  g.save(); g.translate(x, y + Math.sin(t*4)*4); g.rotate(Math.sin(t*2)*0.2);
+  var gl = g.createRadialGradient(0,0,2, 0,0,38);
+  gl.addColorStop(0,'rgba(255,210,60,0.55)'); gl.addColorStop(1,'rgba(255,210,60,0)');
+  g.fillStyle = gl; g.beginPath(); g.arc(0,0,38,0,Math.PI*2); g.fill();
+  g.fillStyle = '#ffd23c';
+  g.beginPath(); g.ellipse(0, -4, 10, 22, 0.2, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#e8a83c';
+  g.beginPath(); g.ellipse(0, -16, 5, 10, 0.2, 0, Math.PI*2); g.fill();
+  g.strokeStyle = '#b5893c'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(0, 16); g.lineTo(0, -26); g.stroke();
+  g.restore();
+}
+function drawChiliItem(x, y, t){
+  g.save(); g.translate(x, y + Math.sin(t*4)*4);
+  var gl = g.createRadialGradient(0,0,2, 0,0,36);
+  gl.addColorStop(0,'rgba(255,80,40,0.5)'); gl.addColorStop(1,'rgba(255,80,40,0)');
+  g.fillStyle = gl; g.beginPath(); g.arc(0,0,36,0,Math.PI*2); g.fill();
+  g.fillStyle = '#d63c0a';
+  g.beginPath(); g.ellipse(0, 2, 11, 20, 0.35, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#ff6b1a';
+  g.beginPath(); g.ellipse(-3, 0, 6, 14, 0.35, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#3a5f26';
+  g.beginPath(); g.ellipse(8, -16, 7, 4, -0.5, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#fff'; g.font = 'bold 11px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+  g.fillText('CEPAT!', 0, 34);
+  g.restore();
+}
+function drawShieldItem(x, y, t){
+  g.save(); g.translate(x, y + Math.sin(t*4)*4);
+  var gl = g.createRadialGradient(0,0,2, 0,0,36);
+  gl.addColorStop(0,'rgba(120,200,255,0.55)'); gl.addColorStop(1,'rgba(120,200,255,0)');
+  g.fillStyle = gl; g.beginPath(); g.arc(0,0,36,0,Math.PI*2); g.fill();
+  g.fillStyle = '#2a7ad9';
+  g.beginPath();
+  g.moveTo(0, -20); g.lineTo(16, -13); g.lineTo(16, 2);
+  g.quadraticCurveTo(16, 14, 0, 22); g.quadraticCurveTo(-16, 14, -16, 2);
+  g.lineTo(-16, -13); g.closePath(); g.fill();
+  g.strokeStyle = '#bfe8ff'; g.lineWidth = 2.5; g.stroke();
+  g.fillStyle = '#fff'; g.font = 'bold 13px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+  g.fillText('1x', 0, 6);
+  g.restore();
+}
+function drawHeartItem(x, y, t){
+  g.save(); g.translate(x, y + Math.sin(t*4)*4);
+  var gl = g.createRadialGradient(0,0,2, 0,0,36);
+  gl.addColorStop(0,'rgba(255,90,90,0.5)'); gl.addColorStop(1,'rgba(255,90,90,0)');
+  g.fillStyle = gl; g.beginPath(); g.arc(0,0,36,0,Math.PI*2); g.fill();
+  heart(0, -4, 1.6, '#e83232');
+  heart(0, -4, 1.6, 'rgba(255,255,255,0.25)');
+  g.fillStyle = '#fff'; g.font = 'bold 11px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+  g.fillText('+1 NYAWA', 0, 32);
+  g.restore();
+}
+
+/* ---------- BURUNG PENOLONG ---------- */
+function drawBird(x, y, t, flap){
+  g.save(); g.translate(x, y);
+  var w = Math.sin(flap*14)*0.9;
+  // sayap belakang
+  g.save(); g.rotate(-0.4 - w*0.5);
+  g.fillStyle = '#2a5a9a';
+  g.beginPath(); g.ellipse(-14, -4, 20, 8, -0.4, 0, Math.PI*2); g.fill();
+  g.restore();
+  // badan
+  g.fillStyle = '#3a7ad9';
+  g.beginPath(); g.ellipse(0, 0, 26, 15, 0, 0, Math.PI*2); g.fill();
+  // dada oranye
+  g.fillStyle = '#ff9a3c';
+  g.beginPath(); g.ellipse(8, 5, 16, 9, 0, 0, Math.PI*2); g.fill();
+  // ekor
+  g.fillStyle = '#2a5a9a';
+  poly([[-22,-2],[-40,-10],[-40,4],[-22,6]], '#2a5a9a');
+  // kepala + paruh
+  circle(22, -6, 11, '#3a7ad9');
+  poly([[30,-8],[42,-4],[30,-1]], '#f5a623');
+  circle(25, -9, 3.4, '#fff');
+  circle(26, -9, 1.8, '#1a1a1a');
+  // sayap depan mengepak
+  g.save(); g.translate(-2, -4); g.rotate(-0.5 + w);
+  g.fillStyle = '#5a9ae8';
+  g.beginPath(); g.ellipse(-6, -12, 22, 9, -0.5, 0, Math.PI*2); g.fill();
+  g.restore();
+  g.restore();
+}
+
+/* ---------- partikel ---------- */
+function spawnFeathers(x, y, n, color){
+  for (var i=0;i<n;i++) parts.push({kind:'feather', x:x, y:y, vx: rr(-140,60), vy: rr(-160,-20),
+    rot: rr(0,6.28), vr: rr(-6,6), life: rr(0.5,1), max:1, c: color || '#c98a3f', s: rr(4,8)});
+}
+function spawnBurst(x, y, n, colors){
+  for (var i=0;i<n;i++) parts.push({kind:'dot', x:x, y:y, vx: rr(-220,220), vy: rr(-260,40),
+    life: rr(0.4,0.9), max:0.9, c: pick(colors), s: rr(3,7)});
+}
+function spawnLeavesBurst(n){
+  for (var i=0;i<n;i++) leaves.push({x: rr(0,W), y: rr(-40,0), s: rr(5,11), vy: rr(25,60),
+    vx: rr(-25,25), rot: rr(0,6.28), vr: rr(-2,2), c: pick(['#e07b2a','#c94f1e','#e8a83c','#a83c1e','#d2691e','#7a9a2e'])});
+}
+function addFloat(x, y, text, color){
+  // teks melayang ditumpuk ke atas supaya tidak saling menutupi
+  var nx = x + rr(-28,28), ny = y - rr(0,24);
+  var n = 0;
+  for (var i=0;i<floats.length;i++) if (floats[i].life > 0.5) n++;
+  ny -= n*30;
+  // geser ke atas bila masih bertabrakan dengan teks lain yang terlihat
+  for (var guard=0; guard<6; guard++){
+    var clash = false;
+    for (var j=0;j<floats.length;j++){
+      var f = floats[j];
+      if (f.life > 0.2 && Math.abs(f.x - nx) < 150 && Math.abs(f.y - ny) < 32) { clash = true; break; }
+    }
+    if (!clash) break;
+    ny -= 34;
+  }
+  floats.push({x:nx, y:ny, text:text, color: color || '#fff', life: 1});
+}
+function updateParts(dt){
+  for (var i=parts.length-1;i>=0;i--){
+    var p = parts[i]; p.life -= dt;
+    if (p.life <= 0) { parts.splice(i,1); continue; }
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    if (p.kind === 'feather') { p.vy += 260*dt; p.vx *= 0.99; p.rot += p.vr*dt; }
+    else { p.vy += 500*dt; }
+  }
+  for (i=floats.length-1;i>=0;i--){
+    var f = floats[i]; f.life -= dt*0.8; f.y -= 42*dt;
+    if (f.life <= 0) floats.splice(i,1);
+  }
+}
+function drawParts(){
+  for (var i=0;i<parts.length;i++){
+    var p = parts[i];
+    g.globalAlpha = clamp(p.life / p.max, 0, 1);
+    if (p.kind === 'feather') {
+      g.save(); g.translate(p.x, p.y); g.rotate(p.rot);
+      g.fillStyle = p.c; g.beginPath(); g.ellipse(0, 0, p.s, p.s*0.5, 0, 0, Math.PI*2); g.fill();
+      g.restore();
+    } else {
+      circle(p.x, p.y, p.s, p.c);
+    }
+  }
+  g.globalAlpha = 1;
+  g.textAlign = 'center';
+  for (i=0;i<floats.length;i++){
+    var f = floats[i];
+    g.globalAlpha = clamp(f.life, 0, 1);
+    g.font = 'bold 22px "Trebuchet MS", sans-serif';
+    g.fillStyle = f.color;
+    g.strokeStyle = 'rgba(40,15,5,0.8)'; g.lineWidth = 4;
+    g.strokeText(f.text, f.x, f.y); g.fillText(f.text, f.x, f.y);
+  }
+  g.globalAlpha = 1;
+}
+
+/* =====================================================================
+   SPAWN — rintangan, monster, pickup, burung
+   ===================================================================== */
+function turkeyBox(){
+  if (turkey.sliding > 0) return {x: turkey.x-52, y: turkey.y-52, w: 104, h: 52};
+  return {x: turkey.x-36, y: turkey.y-98, w: 74, h: 98};
+}
+function boxOf(o){
+  switch(o.kind){
+    case 'oven':  return {x:o.x-52, y:o.y-88, w:104, h:88};
+    case 'knife': {
+      var a = Math.sin(time*2.6)*0.55;
+      var cx = o.x + Math.sin(a)*55, cy = (o.y-150) + Math.cos(a)*55;
+      return {x:cx-46, y:cy-26, w:92, h:52};
+    }
+    case 'fence': return {x:o.x-46, y:o.y-72, w:92, h:72};
+    case 'hay':   return {x:o.x-54, y:o.y-68, w:108, h:68};
+    case 'mud':   return {x:o.x-80, y:o.y-14, w:160, h:16};
+    case 'zombie': return {x:o.x-26, y:o.y-112, w:62, h:112};
+    case 'orc':   return {x:o.x-34, y:o.y-140, w:74, h:140};
+    case 'goblin':return {x:o.x-20, y:o.y-76, w:44, h:76};
+  }
+  return {x:o.x, y:o.y, w:10, h:10};
+}
+function overlaps(a, b){
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+function spawnPattern(){
+  var d = distance;
+  var roll = rng();
+  var x = W + 90;
+  if (d < 80) { spawnObstacle('fence', x); }
+  else if (d < 180) {
+    if (roll < 0.45) spawnObstacle('oven', x);
+    else if (roll < 0.75) spawnObstacle('fence', x);
+    else spawnObstacle('hay', x);
+  } else if (d < 320) {
+    if (roll < 0.3) spawnObstacle('oven', x);
+    else if (roll < 0.55) spawnObstacle('knife', x);
+    else if (roll < 0.75) spawnObstacle('hay', x);
+    else if (roll < 0.9) spawnObstacle('fence', x);
+    else spawnObstacle('mud', x);
+  } else if (d < 600) {
+    if (roll < 0.24) spawnObstacle('oven', x);
+    else if (roll < 0.44) spawnObstacle('knife', x);
+    else if (roll < 0.58) spawnMonster('zombie', x);
+    else if (roll < 0.7) spawnObstacle('mud', x);
+    else if (roll < 0.84) spawnObstacle('hay', x);
+    else spawnObstacle('fence', x);
+  } else {
+    if (roll < 0.2) spawnObstacle('oven', x);
+    else if (roll < 0.38) spawnObstacle('knife', x);
+    else if (roll < 0.52) { spawnMonster('zombie', x); if (rng()<0.5) spawnMonster('goblin', x+120); }
+    else if (roll < 0.64) spawnMonster('orc', x);
+    else if (roll < 0.74) spawnMonster('goblin', x);
+    else if (roll < 0.84) spawnObstacle('mud', x);
+    else if (roll < 0.92) spawnObstacle('hay', x);
+    else spawnObstacle('fence', x);
+  }
+  // busur jagung di atas rintangan tanah (hadiah lompatan)
+  if (rng() < 0.55) {
+    var kind = obstacles[obstacles.length-1].kind;
+    if (kind === 'oven' || kind === 'fence' || kind === 'hay' || kind === 'zombie' || kind === 'orc') {
+      pickups.push({kind:'corn', x:x-40, y:GROUND-170, vy:0, falling:false});
+      pickups.push({kind:'corn', x:x, y:GROUND-205, vy:0, falling:false});
+      pickups.push({kind:'corn', x:x+40, y:GROUND-170, vy:0, falling:false});
+    }
+  }
+  // jarak spawn berikutnya: makin jauh makin rapat, tapi selalu cukup
+  // untuk mendarat setelah lompatan sebelum rintangan berikut
+  spawnIn = clamp(rr(520, 760) - d*0.07, 460, 760);
+}
+function spawnObstacle(kind, x){
+  obstacles.push({kind:kind, x:x, y:GROUND, passed:false, hissed:false});
+}
+function spawnMonster(kind, x){
+  obstacles.push({kind:kind, x:x, y:GROUND, passed:false, run: rr(0,6)});
+}
+function spawnGroundPowerup(){
+  var kind = pick(['chili','shield','heart','feather']);
+  pickups.push({kind:kind, x:W+60, y:GROUND-46, vy:0, falling:false});
+  addFloat(W+60, GROUND-110, kind === 'chili' ? 'CABAI!' : kind === 'shield' ? 'PERISAI!' : kind === 'heart' ? '+1 NYAWA!' : 'BULU EMAS!', '#ffd23c');
+}
+function birdDrop(){
+  var kind = pick(['chili','chili','shield','heart','feather']);
+  pickups.push({kind:kind, x:bird.x, y:bird.y+14, vy:30, falling:true, chute:true});
+  sfx('drop');
+}
+function givePowerup(kind){
+  if (kind === 'chili') {
+    chiliTimer = 6; sfx('power');
+    addFloat(turkey.x, turkey.y-150, 'LARI CEPAT! x1.5', '#ff7b1a');
+    spawnBurst(turkey.x, turkey.y-50, 14, ['#ff7b1a','#ffa31a','#ffd23c']);
+  } else if (kind === 'shield') {
+    shield = true; sfx('shield');
+    addFloat(turkey.x, turkey.y-150, 'PERISAI AKTIF!', '#7ac8ff');
+  } else if (kind === 'heart') {
+    if (lives < MAXLIVES) { lives++; addFloat(turkey.x, turkey.y-150, '+1 NYAWA!', '#ff5a5a'); }
+    else { bonus += 200; addFloat(turkey.x, turkey.y-150, '+200 (NYAWA PENUH)', '#ff5a5a'); }
+    sfx('power');
+  } else if (kind === 'feather') {
+    shield = true; bonus += 150; sfx('power');
+    addFloat(turkey.x, turkey.y-150, 'BULU EMAS! +150 & PERISAI', '#ffd23c');
+  }
+}
+function collectPickup(p){
+  if (p.kind === 'corn') { bonus += 50; sfx('coin'); addFloat(p.x, p.y-20, '+50', '#ffd23c'); }
+  else givePowerup(p.kind);
+  spawnBurst(p.x, p.y, 8, ['#ffd23c','#ffffff','#ff9a3c']);
+}
+
+/* ---------- kena tabrakan ---------- */
+function hitObstacle(o){
+  if (invuln > 0) return;
+  if (shield) {
+    shield = false; invuln = 1.2; shake = 10; flash = 0.35; flashColor = '120,200,255';
+    sfx('shieldpop');
+    addFloat(turkey.x, turkey.y-150, 'PERISAI PECAH!', '#7ac8ff');
+    spawnBurst(turkey.x, turkey.y-60, 18, ['#7ac8ff','#ffffff','#2a7ad9']);
+    return;
+  }
+  lives--; invuln = 1.5; shake = 16; flash = 0.55; flashColor = '255,60,40';
+  threat = clamp(threat + 0.34, 0, 1);
+  sfx('hurt'); gobble(true);
+  spawnFeathers(turkey.x, turkey.y-60, 14, '#c98a3f');
+  spawnFeathers(turkey.x, turkey.y-60, 6, '#ffffff');
+  addFloat(turkey.x, turkey.y-160, '-1 NYAWA!', '#ff5a5a');
+  if (lives <= 0) { lives = 0; toCaught(); }
+}
+
+/* ---------- game flow ---------- */
+function resetWorld(){
+  obstacles = []; pickups = []; parts = []; floats = [];
+  score = 0; bonus = 0; distance = 0; lives = 3;
+  speed = baseSpeed; runTime = 0; threat = 0.25;
+  chiliTimer = 0; shield = false; invuln = 0; slowTimer = 0;
+  spawnIn = 520; powerTimer = 16; birdTimer = 7; clearedCount = 0;
+  turkey.y = GROUND; turkey.vy = 0; turkey.jumps = 0; turkey.sliding = 0; turkey.run = 0;
+  bird.active = false; bird.x = -200;
+  shake = 0; flash = 0;
+}
+function startGame(){
+  audioInit();
+  resetWorld();
+  state = 'play';
+  setPauseBtn();
+  gobble(false);
+  sfx('click');
+}
+function saveBest(){
+  if (distance > best) { best = Math.floor(distance); try { localStorage.setItem('gobbleEscapeBest', String(best)); } catch(e) {} }
+  if (score > bestScore) { bestScore = score; try { localStorage.setItem('gobbleEscapeBestScore', String(bestScore)); } catch(e) {} }
+}
+function toEscaped(){
+  if (state === 'escaped') return;
+  state = 'escaped'; score = Math.floor(distance) + bonus;
+  saveBest(); sfx('win');
+  spawnLeavesBurst(60);
+  spawnBurst(turkey.x, turkey.y-60, 30, ['#ffd23c','#ff9a3c','#7ac8ff','#e07b2a']);
+}
+function toCaught(){
+  if (state === 'caught') return;
+  state = 'caught'; score = Math.floor(distance) + bonus;
+  saveBest(); sfx('lose');
+  spawnFeathers(turkey.x, turkey.y-60, 20, '#c98a3f');
+}
+
+/* ---------- update ---------- */
+var lastStep = 0;
+function update(dt){
+  time += dt;
+  // daun beterbangan selalu
+  for (var i=0;i<leaves.length;i++){
+    var L = leaves[i];
+    L.x += (L.vx + (state==='play'? -speed*0.12 : -8))*dt;
+    L.y += L.vy*dt; L.rot += L.vr*dt;
+    if (L.y > H+20) { L.y = -20; L.x = rr(0,W); }
+    if (L.x < -20) L.x = W+10;
+  }
+  updateParts(dt);
+  if (shake > 0) shake = Math.max(0, shake - dt*30);
+  if (flash > 0) flash = Math.max(0, flash - dt*1.6);
+  if (invuln > 0) invuln -= dt;
+  if (state === 'title') {
+    camX += 60*dt;
+    turkey.run += dt*7;
+    return;
+  }
+  if (state === 'escaped' || state === 'caught') {
+    camX += 12*dt;
+    return;
+  }
+  if (state !== 'play') return;
+  runTime += dt;
+  musicTick();
+  // kecepatan: naik dengan jarak, cabai x1.5, lumpur x0.55
+  var target = baseSpeed + Math.min(300, distance*0.16);
+  if (chiliTimer > 0) { chiliTimer -= dt; target *= 1.5; }
+  if (slowTimer > 0) { slowTimer -= dt; target *= 0.55; }
+  speed = lerp(speed, target, clamp(dt*2, 0, 1));
+  distance += speed*dt/40;
+  score = Math.floor(distance) + bonus;
+  camX += speed*dt;
+  // petani: makin dekat saat kena, makin jauh saat cabai
+  threat = clamp(threat - dt*0.012 - (chiliTimer>0 ? dt*0.05 : 0), 0, 1);
+  // kalkun: fisika lompat
+  turkey.run += dt * (6 + speed/90);
+  if (turkey.sliding > 0) turkey.sliding -= dt;
+  if (turkey.slideCd > 0) turkey.slideCd -= dt;
+  if (keys['ArrowDown'] || keys['KeyS']) { if (turkey.y >= GROUND && turkey.slideCd <= 0) turkey.sliding = 0.2; }
+  if (turkey.flap > 0) turkey.flap -= dt;
+  turkey.vy += 2500*dt;
+  turkey.y += turkey.vy*dt;
+  if (turkey.y >= GROUND) {
+    if (turkey.vy > 500) { sfx('land'); spawnBurst(turkey.x, GROUND, 5, ['#c9a06a','#8a6238']); }
+    turkey.y = GROUND; turkey.vy = 0; turkey.jumps = 0;
+  }
+  // langkah
+  if (turkey.y >= GROUND && Math.floor(turkey.run*2) !== Math.floor((turkey.run - dt*(6+speed/90))*2)) {
+    lastStep++;
+    if (lastStep % 2 === 0) sfx('step');
+  }
+  // spawn rintangan
+  spawnIn -= speed*dt;
+  if (spawnIn <= 0) spawnPattern();
+  powerTimer -= dt;
+  if (powerTimer <= 0) { spawnGroundPowerup(); powerTimer = rr(13, 20); }
+  // burung penolong
+  birdTimer -= dt;
+  if (birdTimer <= 0 && !bird.active) {
+    bird.active = true; bird.x = W + 80; bird.y = rr(120, 210); bird.dropIn = rr(1.2, 2.2);
+    sfx('chirp');
+  }
+  if (bird.active) {
+    bird.flap += dt;
+    bird.x -= (speed*0.55 + 60)*dt;
+    bird.y += Math.sin(time*3)*14*dt;
+    bird.dropIn -= dt;
+    if (bird.dropIn <= 0) { birdDrop(); bird.dropIn = rr(2.5, 4); }
+    if (bird.x < -120) { bird.active = false; birdTimer = rr(8, 13); }
+  }
+  // gerak rintangan
+  var tb = turkeyBox();
+  var inMud = false;
+  for (i=obstacles.length-1;i>=0;i--){
+    var o = obstacles[i];
+    var drift = (o.kind === 'zombie') ? 26 : (o.kind === 'goblin') ? 70 : (o.kind === 'orc') ? 14 : 0;
+    o.x -= (speed + drift)*dt;
+    if (o.kind === 'zombie' || o.kind === 'orc' || o.kind === 'goblin') o.run += dt*8;
+    if (o.kind === 'oven' && !o.hissed && o.x < W + 40) { o.hissed = true; sfx('hiss'); }
+    if (o.kind === 'knife' && !o.hissed && o.x < W + 40) { o.hissed = true; sfx('swish'); }
+    if (!o.passed && o.x + 60 < turkey.x - 40) {
+      o.passed = true; bonus += 10; clearedCount++;
+    }
+    if (o.x < -220) { obstacles.splice(i,1); continue; }
+    var ob = boxOf(o);
+    if (o.kind === 'mud') {
+      if (overlaps(tb, ob)) { inMud = true; if (Math.random()<dt*8) spawnBurst(turkey.x, GROUND, 1, ['#6b4423','#5d3a17']); }
+      continue;
+    }
+    if (overlaps(tb, ob)) hitObstacle(o);
+    if (state !== 'play') return;
+  }
+  if (inMud) {
+    if (slowTimer <= 0) sfx('mud');
+    slowTimer = 0.25; threat = clamp(threat + dt*0.06, 0, 1);
+  }
+  // pickup
+  for (i=pickups.length-1;i>=0;i--){
+    var p = pickups[i];
+    if (p.falling) {
+      p.vy += 900*dt; p.y += p.vy*dt;
+      if (p.y >= GROUND-46) { p.y = GROUND-46; p.falling = false; p.chute = false; sfx('thud'); }
+    } else {
+      p.x -= speed*dt;
+    }
+    if (p.x < -60) { pickups.splice(i,1); continue; }
+    var pb = {x:p.x-24, y:p.y-24, w:48, h:48};
+    if (overlaps(tb, pb)) { collectPickup(p); pickups.splice(i,1); }
+  }
+  // menang?
+  if (distance >= GOAL_M) toEscaped();
+}
+
+/* ---------- gambar dunia (saat play) ---------- */
+function drawWorld(){
+  drawBackground(1/60);
+  // burung penolong + bayangannya
+  if (bird.active) {
+    ellipse(bird.x, GROUND+8, 26, 6, 'rgba(30,15,5,0.2)');
+    drawBird(bird.x, bird.y, time, bird.flap);
+    g.fillStyle = '#3a7ad9'; g.font = 'bold 12px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+    var bx = clamp(bird.x, 80, W-80);
+    rrRect(bx-72, bird.y-48, 144, 20, 9, 'rgba(20,30,60,0.65)');
+    g.fillStyle = '#bfe0ff';
+    g.fillText('BURUNG PENOLONG', bx, bird.y - 34);
+  }
+  // pickup jatuh (parasut daun + bayangan)
+  for (var i=0;i<pickups.length;i++){
+    var p = pickups[i];
+    if (p.falling) {
+      var hFrac = clamp((GROUND - p.y)/500, 0.15, 1);
+      ellipse(p.x, GROUND+6, 20*hFrac, 5*hFrac, 'rgba(30,15,5,0.25)');
+      if (p.chute) {
+        g.fillStyle = '#7a9a2e';
+        g.beginPath(); g.ellipse(p.x, p.y-26, 22, 10, 0, Math.PI, 0); g.fill();
+        g.strokeStyle = '#5d7a24'; g.lineWidth = 1.5;
+        g.beginPath(); g.moveTo(p.x-20, p.y-26); g.lineTo(p.x-8, p.y-8); g.stroke();
+        g.beginPath(); g.moveTo(p.x+20, p.y-26); g.lineTo(p.x+8, p.y-8); g.stroke();
+      }
+    }
+    if (p.kind === 'corn') drawCornItem(p.x, p.y, time);
+    else if (p.kind === 'chili') drawChiliItem(p.x, p.y, time);
+    else if (p.kind === 'shield') drawShieldItem(p.x, p.y, time);
+    else if (p.kind === 'heart') drawHeartItem(p.x, p.y, time);
+    else if (p.kind === 'feather') drawFeatherItem(p.x, p.y, time);
+  }
+  // rintangan & monster
+  for (i=0;i<obstacles.length;i++){
+    var o = obstacles[i];
+    if (o.kind === 'oven') drawOven(o.x, o.y, time);
+    else if (o.kind === 'knife') drawKnifeTrap(o.x, o.y, time);
+    else if (o.kind === 'fence') drawFenceOb(o.x, o.y);
+    else if (o.kind === 'hay') drawHay(o.x, o.y);
+    else if (o.kind === 'mud') drawMud(o.x, o.y, time);
+    else if (o.kind === 'zombie') drawZombie(o.x, o.y, time, o.run || 0);
+    else if (o.kind === 'orc') drawOrc(o.x, o.y, time, o.run || 0);
+    else if (o.kind === 'goblin') drawGoblin(o.x, o.y, time, o.run || 0);
+  }
+  // kalkun
+  drawTurkey(turkey.x, turkey.y, {
+    run: turkey.run, jumping: turkey.y < GROUND - 4,
+    sliding: turkey.sliding > 0, blink: invuln,
+    flap: turkey.flap, shield: shield, chili: chiliTimer > 0,
+    scared: threat > 0.45
+  });
+  // petani pengejar (tepi kiri, makin dekat saat threat naik)
+  var fx = -30 + threat*150;
+  drawFarmer(fx, GROUND, {run: turkey.run*1.15, threat: threat});
+  if (threat > 0.62) {
+    g.save();
+    g.globalAlpha = 0.6 + Math.sin(time*8)*0.4;
+    rrRect(fx + 62, GROUND - 226, 208, 34, 9, 'rgba(40,5,5,0.75)');
+    g.fillStyle = '#ff5a4a'; g.font = 'bold 18px "Trebuchet MS", sans-serif'; g.textAlign = 'left';
+    g.fillText('PETANI MENDEKAT!', fx + 74, GROUND - 202);
+    g.restore();
+  }
+  drawParts();
+  // daun beterbangan
+  for (i=0;i<leaves.length;i++){
+    var L = leaves[i];
+    g.save(); g.translate(L.x, L.y); g.rotate(L.rot);
+    g.fillStyle = L.c; g.beginPath(); g.ellipse(0, 0, L.s, L.s*0.55, 0, 0, Math.PI*2); g.fill();
+    g.restore();
+  }
+  // garis kecepatan saat cabai — hanya dekat tanah, di belakang kalkun
+  if (chiliTimer > 0) {
+    g.strokeStyle = 'rgba(255,255,255,0.35)'; g.lineWidth = 3;
+    for (i=0;i<5;i++){
+      var sy = 490 + i*18;
+      var sx = ((i*397 - camX*2.2) % 1400 + 1400) % 1400 - 60;
+      g.beginPath(); g.moveTo(sx, sy); g.lineTo(sx+62, sy); g.stroke();
+    }
+  }
+}
+
+/* =====================================================================
+   HUD
+   ===================================================================== */
+function drawHUD(){
+  // bar atas
+  g.fillStyle = 'rgba(30,12,4,0.55)';
+  g.fillRect(0, 0, W, 78);
+  g.fillStyle = 'rgba(255,214,140,0.9)';
+  g.fillRect(0, 78, W, 3);
+  // skor
+  g.textAlign = 'left';
+  g.fillStyle = '#ffd23c'; g.font = 'bold 15px "Trebuchet MS", sans-serif';
+  g.fillText('SKOR', 18, 26);
+  g.fillStyle = '#ffffff'; g.font = 'bold 30px "Trebuchet MS", sans-serif';
+  g.fillText(String(score), 18, 56);
+  // jarak + progress ke gerbang hutan
+  var px = 200, pw = 420;
+  g.fillStyle = '#ffd23c'; g.font = 'bold 15px "Trebuchet MS", sans-serif';
+  g.fillText('JARAK', px, 26);
+  g.fillStyle = '#ffffff'; g.font = 'bold 26px "Trebuchet MS", sans-serif';
+  g.fillText(Math.floor(distance) + ' m / ' + GOAL_M + ' m', px, 54);
+  rrRect(px, 62, pw, 10, 5, 'rgba(255,255,255,0.25)');
+  rrRect(px, 62, pw * clamp(distance/GOAL_M, 0, 1), 10, 5, '#7ac83c');
+  // ikon gerbang di ujung bar
+  g.fillStyle = '#ffd98e'; g.font = 'bold 13px "Trebuchet MS", sans-serif'; g.textAlign = 'center';
+  g.fillText('HUTAN', px + pw + 32, 72);
+  // nyawa
+  g.textAlign = 'left';
+  g.fillStyle = '#ffd23c'; g.font = 'bold 15px "Trebuchet MS", sans-serif';
+  g.fillText('NYAWA', 700, 26);
+  for (var i=0;i<MAXLIVES;i++){
+    var hx = 712 + i*30, hy = 46;
+    if (i < lives) heart(hx, hy, 1.25, '#ff3b30');
+    else { g.strokeStyle = 'rgba(255,255,255,0.5)'; g.lineWidth = 2; heart(hx, hy, 1.25, 'rgba(255,255,255,0.12)'); }
+  }
+  // kecepatan
+  var kmh = Math.round(speed * 0.09 * (chiliTimer > 0 ? 1.5 : 1) * (slowTimer > 0 ? 0.55 : 1));
+  g.fillStyle = '#ffd23c'; g.font = 'bold 15px "Trebuchet MS", sans-serif';
+  g.fillText('KECEPATAN', 870, 26);
+  g.fillStyle = '#ffffff'; g.font = 'bold 26px "Trebuchet MS", sans-serif';
+  g.fillText(kmh + ' km/j', 870, 54);
+  // chip power-up aktif — di bawah bar HUD (kanan), jauh dari tombol HTML
+  var chipX = W - 196, chipY = 88;
+  g.textAlign = 'left';
+  if (chiliTimer > 0) {
+    rrRect(chipX, chipY, 182, 46, 10, 'rgba(214,60,10,0.88)');
+    g.fillStyle = '#ff7b1a';
+    g.beginPath(); g.ellipse(chipX+20, chipY+23, 8, 12, 0, 0, Math.PI*2); g.fill();
+    g.fillStyle = '#ffd23c'; g.font = 'bold 19px "Trebuchet MS", sans-serif';
+    g.fillText('CABAI x1.5', chipX+36, chipY+21);
+    g.fillStyle = '#ffffff'; g.font = 'bold 13px "Trebuchet MS", sans-serif';
+    g.fillText('sisa ' + Math.ceil(chiliTimer) + ' detik', chipX+36, chipY+39);
+    chipY += 54;
+  }
+  if (shield) {
+    rrRect(chipX, chipY, 182, 46, 10, 'rgba(42,122,217,0.88)');
+    g.fillStyle = '#bfe8ff'; g.font = 'bold 18px "Trebuchet MS", sans-serif';
+    g.fillText('PERISAI AKTIF', chipX+14, chipY+21);
+    g.fillStyle = '#ffffff'; g.font = 'bold 13px "Trebuchet MS", sans-serif';
+    g.fillText('menahan 1 tabrakan', chipX+14, chipY+39);
+  }
+  // bar ancaman petani (bawah kiri)
+  g.textAlign = 'left';
+  g.fillStyle = 'rgba(30,12,4,0.6)';
+  rrRect(14, H-52, 240, 38, 9, 'rgba(30,12,4,0.6)');
+  g.fillStyle = '#ffb347'; g.font = 'bold 13px "Trebuchet MS", sans-serif';
+  g.fillText('PETANI', 24, H-28);
+  rrRect(96, H-38, 140, 10, 5, 'rgba(255,255,255,0.25)');
+  var tc = threat > 0.62 ? '#ff3b1a' : (threat > 0.4 ? '#ff9a1a' : '#7ac83c');
+  rrRect(96, H-38, 140*threat, 10, 5, tc);
+  // hint kontrol (bawah kanan, samar)
+  g.fillStyle = 'rgba(255,248,231,0.75)'; g.font = '13px "Trebuchet MS", sans-serif'; g.textAlign = 'right';
+  g.fillText('SPASI lompat x2  •  BAWAH slide  •  P jeda  •  M suara', W-16, H-24);
+}
+
+/* =====================================================================
+   LAYAR — judul / menang / kalah / jeda
+   ===================================================================== */
+function panel(x, y, w, h, alpha){
+  g.fillStyle = 'rgba(25,10,4,' + (alpha || 0.72) + ')';
+  rrRect(x, y, w, h, 18, 'rgba(25,10,4,' + (alpha || 0.72) + ')');
+  g.strokeStyle = 'rgba(255,214,140,0.9)'; g.lineWidth = 3;
+  g.beginPath();
+  g.moveTo(x+18, y); g.arcTo(x+w, y, x+w, y+h, 18); g.arcTo(x+w, y+h, x, y+h, 18);
+  g.arcTo(x, y+h, x, y, 18); g.arcTo(x, y, x+w, y, 18); g.closePath(); g.stroke();
+}
+function drawTitle(){
+  drawBackground(1/60);
+  // kalkun idle besar di kiri + petani mengintai di kiri
+  drawTurkey(210, GROUND, {run: Math.sin(time*2)*0.4, scared: true, scale: 1.15});
+  drawFarmer(62, GROUND, {run: time*4, threat: 0.5, scale: 0.95});
+  // oven + pisau + zombie sebagai preview di kanan (di luar panel)
+  drawOven(1130, GROUND, time);
+  drawKnifeTrap(1210, GROUND, time);
+  drawZombie(1010, GROUND, time, time*3);
+  drawBird(980, 130, time, time);
+  for (var i=0;i<leaves.length;i++){
+    var L = leaves[i];
+    g.save(); g.translate(L.x, L.y); g.rotate(L.rot);
+    g.fillStyle = L.c; g.beginPath(); g.ellipse(0, 0, L.s, L.s*0.55, 0, 0, Math.PI*2); g.fill();
+    g.restore();
+  }
+  // panel judul — semua teks di DALAM panel
+  panel(340, 60, 600, 480, 0.66);
+  g.textAlign = 'center';
+  g.fillStyle = '#ffd23c';
+  g.font = 'bold 74px "Trebuchet MS", sans-serif';
+  g.strokeStyle = 'rgba(90,30,5,0.9)'; g.lineWidth = 8;
+  g.strokeText('GOBBLE', 640, 150); g.fillText('GOBBLE', 640, 150);
+  g.fillStyle = '#ff7b1a';
+  g.strokeText('ESCAPE', 640, 220); g.fillText('ESCAPE', 640, 220);
+  g.fillStyle = '#fff8e7'; g.font = 'bold 21px "Trebuchet MS", sans-serif';
+  g.fillText('Kalkun raksasa kabur dari hidangan Thanksgiving!', 640, 262);
+  g.fillStyle = '#ffd98e'; g.font = '16px "Trebuchet MS", sans-serif';
+  g.fillText('Lompati OVEN yang menyala, slide di bawah PISAU UKIR,', 640, 292);
+  g.fillText('hindari zombie, orc & goblin — dan jangan sampai petani menangkapmu!', 640, 314);
+  g.fillStyle = '#7ac8ff'; g.font = 'bold 15px "Trebuchet MS", sans-serif';
+  g.fillText('Burung penolong menjatuhkan cabai, perisai & nyawa dari langit!', 640, 344);
+  g.fillStyle = '#ffffff'; g.font = 'bold 17px "Trebuchet MS", sans-serif';
+  g.fillText('SPASI / KLIK = lompat (2x)    •    PANAH BAWAH / KLIK BAWAH = slide', 640, 374);
+  // tombol mulai berkedip
+  if (Math.floor(time*1.6)%2 === 0) {
+    g.fillStyle = '#ffd23c'; g.font = 'bold 26px "Trebuchet MS", sans-serif';
+    g.fillText('▶  TEKAN SPASI / KLIK UNTUK MULAI  ◀', 640, 420);
+  }
+  g.fillStyle = '#ffd98e'; g.font = '15px "Trebuchet MS", sans-serif';
+  g.fillText('Selamat 1500 m sampai gerbang hutan  •  3 nyawa  •  P jeda  •  M suara', 640, 452);
+  if (best > 0) {
+    g.fillStyle = '#ffffff'; g.font = 'bold 17px "Trebuchet MS", sans-serif';
+    g.fillText('Jarak terbaik: ' + best + ' m   •   Skor terbaik: ' + bestScore, 640, 484);
+  }
+}
+function drawStats(y0){
+  g.textAlign = 'center';
+  g.fillStyle = '#ffd98e'; g.font = 'bold 19px "Trebuchet MS", sans-serif';
+  g.fillText('Jarak: ' + Math.floor(distance) + ' m     Skor: ' + score + '     Rintangan dilewati: ' + clearedCount, 640, y0);
+  if (best > 0) {
+    g.fillStyle = '#ffffff'; g.font = '16px "Trebuchet MS", sans-serif';
+    g.fillText('Terbaik: ' + best + ' m  •  ' + bestScore + ' poin', 640, y0 + 30);
+  }
+}
+function drawCaught(){
+  drawBackground(1/60);
+  g.fillStyle = 'rgba(40,5,5,0.45)'; g.fillRect(0, 0, W, H);
+  panel(330, 84, 620, 300, 0.8);
+  g.textAlign = 'center';
+  g.fillStyle = '#ff5a4a'; g.font = 'bold 64px "Trebuchet MS", sans-serif';
+  g.strokeStyle = 'rgba(60,5,5,0.9)'; g.lineWidth = 8;
+  g.strokeText('TERTANGKAP!', 640, 168); g.fillText('TERTANGKAP!', 640, 168);
+  g.fillStyle = '#fff8e7'; g.font = 'bold 21px "Trebuchet MS", sans-serif';
+  g.fillText('Petani berhasil menangkapmu...', 640, 212);
+  g.fillText('Kamu hampir jadi hidangan Thanksgiving!', 640, 242);
+  g.fillStyle = '#ffd98e'; g.font = '17px "Trebuchet MS", sans-serif';
+  g.fillText('Tips: slide di bawah pisau ukir, lompat tinggi di atas oven,', 640, 276);
+  g.fillText('ambil perisai dari burung penolong untuk menahan 1 tabrakan.', 640, 300);
+  drawStats(330);
+  if (Math.floor(time*1.6)%2 === 0) {
+    rrRect(380, 396, 520, 36, 10, 'rgba(20,8,4,0.75)');
+    g.fillStyle = '#ffd23c'; g.font = 'bold 24px "Trebuchet MS", sans-serif';
+    g.fillText('TEKAN R / KLIK UNTUK MAIN LAGI', 640, 422);
+  }
+  // petani memegang kalkun terbalik — digambar SETELAH panel supaya terlihat jelas
+  drawFarmer(520, GROUND, {run: 0, threat: 1, scale: 1.15});
+  g.save(); g.translate(655, 480); g.rotate(Math.PI);
+  drawTurkey(0, 0, {run: 0, scared: true, scale: 0.9});
+  g.restore();
+  // mata pusing (X) di kepala kalkun yang terbalik (kepala di bawah)
+  g.strokeStyle = '#1a1a1a'; g.lineWidth = 3;
+  g.beginPath(); g.moveTo(610, 558); g.lineTo(624, 572); g.moveTo(624, 558); g.lineTo(610, 572); g.stroke();
+  drawParts();
+}
+function drawEscaped(){
+  drawBackground(1/60);
+  drawForestGate(1000, 470, 1.5);
+  drawTurkey(430, GROUND, {run: time*8, scared: false, scale: 1.25});
+  drawBird(1130, 110, time, time);
+  for (var i=0;i<leaves.length;i++){
+    var L = leaves[i];
+    g.save(); g.translate(L.x, L.y); g.rotate(L.rot);
+    g.fillStyle = L.c; g.beginPath(); g.ellipse(0, 0, L.s, L.s*0.55, 0, 0, Math.PI*2); g.fill();
+    g.restore();
+  }
+  drawParts();
+  panel(330, 84, 620, 300, 0.78);
+  g.textAlign = 'center';
+  g.fillStyle = '#7ac83c'; g.font = 'bold 62px "Trebuchet MS", sans-serif';
+  g.strokeStyle = 'rgba(20,50,5,0.9)'; g.lineWidth = 8;
+  g.strokeText('SELAMAT! LOLOS!', 640, 168); g.fillText('SELAMAT! LOLOS!', 640, 168);
+  g.fillStyle = '#fff8e7'; g.font = 'bold 21px "Trebuchet MS", sans-serif';
+  g.fillText('Kamu sampai di gerbang hutan — 1500 m!', 640, 212);
+  g.fillText('Thanksgiving tahun ini tanpa kalkun panggang!', 640, 242);
+  g.fillStyle = '#ffd98e'; g.font = '17px "Trebuchet MS", sans-serif';
+  g.fillText('Petani, oven, pisau, zombie, orc & goblin — semuanya tertinggal!', 640, 276);
+  g.fillText('Burung penolong berterima kasih atas kerja samamu.', 640, 300);
+  drawStats(330);
+  if (Math.floor(time*1.6)%2 === 0) {
+    rrRect(380, 396, 520, 36, 10, 'rgba(20,8,4,0.75)');
+    g.fillStyle = '#ffd23c'; g.font = 'bold 24px "Trebuchet MS", sans-serif';
+    g.fillText('TEKAN R / KLIK UNTUK MAIN LAGI', 640, 422);
+  }
+}
+function drawPaused(){
+  drawWorld();
+  g.fillStyle = 'rgba(20,10,4,0.6)'; g.fillRect(0, 0, W, H);
+  panel(440, 250, 400, 190, 0.85);
+  g.textAlign = 'center';
+  g.fillStyle = '#ffd23c'; g.font = 'bold 44px "Trebuchet MS", sans-serif';
+  g.fillText('JEDA', 640, 320);
+  g.fillStyle = '#fff8e7'; g.font = '18px "Trebuchet MS", sans-serif';
+  g.fillText('Tekan P / JEDA untuk lanjut', 640, 360);
+  g.fillText('M untuk suara on/off', 640, 390);
+}
+
+/* ---------- loop utama ---------- */
+var lastT = 0;
+function frame(ts){
+  requestAnimationFrame(frame);
+  var dt = Math.min(0.05, (ts - lastT)/1000 || 0.016);
+  lastT = ts;
+  update(dt);
+  g.save();
+  if (shake > 0) g.translate(rr(-shake, shake), rr(-shake, shake));
+  if (state === 'title') drawTitle();
+  else if (state === 'play' || state === 'paused') {
+    if (state === 'paused') drawPaused();
+    else { drawWorld(); drawHUD(); }
+  }
+  else if (state === 'caught') drawCaught();
+  else if (state === 'escaped') drawEscaped();
+  g.restore();
+  if (flash > 0) {
+    g.fillStyle = 'rgba(' + flashColor + ',' + (flash*0.5) + ')';
+    g.fillRect(0, 0, W, H);
+  }
+}
+
+/* =====================================================================
+   HOOK QA — ?scene= & window.__game
+   ===================================================================== */
+window.__game = {
+  get state(){ return state; },
+  get score(){ return score; },
+  get distance(){ return distance; },
+  get lives(){ return lives; },
+  get speed(){ return speed; },
+  get threat(){ return threat; },
+  get chiliTimer(){ return chiliTimer; },
+  get shield(){ return shield; },
+  get birdActive(){ return bird.active; },
+  get obstacles(){ return obstacles.length; },
+  get nextObstacle(){
+    var bestO = null;
+    for (var i=0;i<obstacles.length;i++){
+      var o = obstacles[i];
+      if (o.x > turkey.x - 60 && (!bestO || o.x < bestO.x)) bestO = o;
+    }
+    return bestO ? {kind: bestO.kind, x: Math.round(bestO.x - turkey.x), y: Math.round(bestO.y)} : null;
+  },
+  get turkeyY(){ return Math.round(turkey.y); },
+  start: function(){ startGame(); },
+  jump: function(){ doJump(); },
+  slide: function(){ doSlide(); },
+  pause: function(){ togglePause(); },
+  mute: function(){ toggleMute(); },
+  setState: function(s){
+    if (s === 'play') startGame();
+    else if (s === 'title') { state = 'title'; setPauseBtn(); }
+    else if (s === 'paused') { state = 'paused'; setPauseBtn(); }
+    else if (s === 'caught') { lives = 0; toCaught(); }
+    else if (s === 'escaped') { distance = GOAL_M; toEscaped(); }
+  },
+  toEscaped: function(){ distance = GOAL_M; toEscaped(); },
+  toCaught: function(){ lives = 0; toCaught(); },
+  // helper debug/QA tambahan
+  setDistance: function(m){ distance = m; },
+  setLives: function(n){ lives = n; },
+  give: function(kind){ givePowerup(kind); },
+  damage: function(){ var s = shield; shield = false; var iv = invuln; invuln = 0; hitObstacle({kind:'debug'}); if (s) shield = false; invuln = 0; },
+  spawnBird: function(){ bird.active = true; bird.x = turkey.x + 260; bird.y = 150; bird.dropIn = 0.5; },
+  spawn: function(kind){ spawnObstacle(kind, W - 100); }
+};
+
+/* ---------- boot ---------- */
+function stageShowcase(){
+  // adegan pameran untuk screenshot: kalkun melompat di atas oven,
+  // pisau + zombie + goblin + burung + power-up — semua terlihat
+  resetWorld();
+  state = 'play';
+  threat = 0.55;
+  turkey.y = GROUND - 130; turkey.vy = -260; turkey.jumps = 1; turkey.flap = 0.4;
+  spawnObstacle('oven', 780);
+  spawnObstacle('knife', 1000);
+  spawnMonster('zombie', 1160);
+  spawnMonster('goblin', 1270);
+  pickups.push({kind:'corn', x:640, y:GROUND-120, vy:0, falling:false});
+  pickups.push({kind:'corn', x:690, y:GROUND-160, vy:0, falling:false});
+  pickups.push({kind:'chili', x:560, y:GROUND-46, vy:0, falling:false});
+  bird.active = true; bird.x = 900; bird.y = 140; bird.dropIn = 1.5;
+  spawnIn = 900;
+}
+function stagePowerups(){
+  // adegan pameran power-up untuk screenshot: perisai + cabai aktif,
+  // burung menjatuhkan perisai, hati di tanah, oven/pisau/zombie di frame
+  resetWorld();
+  state = 'play';
+  threat = 0.55;
+  shield = true; chiliTimer = 5;
+  spawnObstacle('oven', 820);
+  spawnObstacle('knife', 1060);
+  spawnMonster('zombie', 1220);
+  spawnMonster('goblin', 1270);
+  pickups.push({kind:'heart', x:600, y:GROUND-46, vy:0, falling:false});
+  pickups.push({kind:'corn', x:680, y:GROUND-120, vy:0, falling:false});
+  pickups.push({kind:'corn', x:730, y:GROUND-160, vy:0, falling:false});
+  bird.active = true; bird.x = 900; bird.y = 140; bird.dropIn = 1.2;
+  pickups.push({kind:'shield', x:900, y:220, vy:30, falling:true, chute:true});
+  spawnIn = 900;
+}
+(function boot(){
+  var scene = params.get('scene');
+  var showcase = params.get('showcase');
+  if (scene === 'play') {
+    if (showcase === 'powerups') stagePowerups();
+    else if (showcase === '1') stageShowcase();
+    else startGame();
+  } else if (scene === 'caught') {
+    resetWorld(); distance = 812; bonus = 480; score = 812 + bonus; clearedCount = 24; lives = 0; state = 'caught';
+    threat = 1;
+  } else if (scene === 'escaped') {
+    resetWorld(); distance = GOAL_M; bonus = 860; score = GOAL_M + bonus; clearedCount = 38; lives = 2; state = 'escaped';
+    spawnLeavesBurst(40);
+  }
+  requestAnimationFrame(frame);
+  window.__gameReady = true;
+})();
+</script>
+</body>
+</html>
